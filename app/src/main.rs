@@ -1,0 +1,679 @@
+//! Volume Boost: a tray slider that raises system volume past 100%.
+//!
+//! The audio work happens inside Equalizer APO. This app only writes
+//! `boost.txt` in Equalizer APO's config folder, which loads our limiter
+//! plugin (boost_limiter.dll) with the chosen gain. Equalizer APO notices the
+//! file change and reloads on its own.
+#![windows_subsystem = "windows"]
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const MIN: i32 = 100;
+const MAX: i32 = 400;
+const MAX_GAIN_DB: f64 = 12.0; // must match the limiter plugin
+const PLUGIN: &str = "boost_limiter.dll";
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_SHOW_POPUP: u32 = WM_APP + 2;
+const TIMER_WRITE: usize = 1;
+const TRAY_ID: u32 = 1;
+
+const ID_PRESET: usize = 100; // 100 + percent / 10
+const ID_STARTUP: usize = 10;
+const ID_DEVICES: usize = 11;
+const ID_QUIT: usize = 12;
+
+const REG_APP: &str = "Software\\VolumeBoost";
+const REG_RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "Volume Boost";
+const CLASS: &str = "VolumeBoostPopup";
+
+// Base layout in 96-dpi pixels.
+const W: i32 = 300;
+const H: i32 = 128;
+const PAD: i32 = 20;
+const TRACK_Y: i32 = 78;
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+const BG: u32 = rgb(31, 32, 35);
+const TEXT: u32 = rgb(226, 222, 214);
+const MUTED: u32 = rgb(150, 147, 140);
+const FAINT: u32 = rgb(110, 108, 103);
+const TRACK: u32 = rgb(58, 59, 64);
+const ACCENT: u32 = rgb(226, 164, 82);
+const WARN: u32 = rgb(214, 140, 110);
+const BORDER: u32 = rgb(60, 61, 66);
+
+struct State {
+    hwnd: Cell<HWND>,
+    percent: Cell<i32>,
+    dragging: Cell<bool>,
+    write_pending: Cell<bool>,
+    hidden_at: Cell<Option<Instant>>,
+    icon_on: Cell<HICON>,
+    icon_off: Cell<HICON>,
+    taskbar_created: Cell<u32>,
+    status: RefCell<String>,
+}
+
+thread_local! {
+    static S: State = State {
+        hwnd: Cell::new(null_mut()),
+        percent: Cell::new(MIN),
+        dragging: Cell::new(false),
+        write_pending: Cell::new(false),
+        hidden_at: Cell::new(None),
+        icon_on: Cell::new(null_mut()),
+        icon_off: Cell::new(null_mut()),
+        taskbar_created: Cell::new(0),
+        status: RefCell::new(String::new()),
+    };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hiword(v: usize) -> u16 {
+    ((v >> 16) & 0xffff) as u16
+}
+
+// ---------------------------------------------------------------- registry
+
+fn reg_get_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
+    let (k, n) = (wide(key), wide(name));
+    let mut v: u32 = 0;
+    let mut len = size_of::<u32>() as u32;
+    let r = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut c_void, &mut len) };
+    (r == ERROR_SUCCESS).then_some(v)
+}
+
+fn reg_get_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let (k, n) = (wide(key), wide(name));
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len) };
+    if r != ERROR_SUCCESS {
+        return None;
+    }
+    let chars = (len as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..chars]))
+}
+
+fn reg_set_dword(key: &str, name: &str, v: u32) {
+    let (k, n) = (wide(key), wide(name));
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_DWORD, &v as *const u32 as *const c_void, 4);
+    }
+}
+
+fn reg_set_string(key: &str, name: &str, v: &str) {
+    let (k, n, d) = (wide(key), wide(name), wide(v));
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, d.as_ptr() as *const c_void, (d.len() * 2) as u32);
+    }
+}
+
+fn reg_delete(key: &str, name: &str) {
+    let (k, n) = (wide(key), wide(name));
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr());
+    }
+}
+
+fn startup_enabled() -> bool {
+    reg_get_string(HKEY_CURRENT_USER, REG_RUN, RUN_NAME).is_some()
+}
+
+fn set_startup(on: bool) {
+    if on {
+        if let Ok(exe) = std::env::current_exe() {
+            reg_set_string(REG_RUN, RUN_NAME, &format!("\"{}\"", exe.display()));
+        }
+    } else {
+        reg_delete(REG_RUN, RUN_NAME);
+    }
+}
+
+// ------------------------------------------------------------ boost config
+
+fn eq_apo_dir() -> Option<String> {
+    reg_get_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\EqualizerAPO", "InstallPath")
+}
+
+fn gain_db(percent: i32) -> f64 {
+    20.0 * (percent as f64 / 100.0).log10()
+}
+
+fn boost_text(percent: i32) -> String {
+    if percent <= MIN {
+        "# Volume Boost: off\r\n".to_string()
+    } else {
+        let norm = (gain_db(percent) / MAX_GAIN_DB).clamp(0.0, 1.0);
+        format!(
+            "# Volume Boost: {percent}%\r\nVSTPlugin: Library {PLUGIN} Gain {norm:.5}\r\n"
+        )
+    }
+}
+
+/// Writes boost.txt and makes sure config.txt includes it.
+fn write_config(percent: i32) -> Result<(), String> {
+    let base = eq_apo_dir().ok_or("Equalizer APO is not installed")?;
+    let cfg = std::path::Path::new(&base).join("config");
+    if !std::path::Path::new(&base).join("VSTPlugins").join(PLUGIN).exists() {
+        return Err(format!("{PLUGIN} is missing from Equalizer APO's VSTPlugins folder"));
+    }
+    let main = cfg.join("config.txt");
+    let current = std::fs::read_to_string(&main).unwrap_or_default();
+    if !current.lines().any(|l| l.trim().eq_ignore_ascii_case("Include: boost.txt")) {
+        let joined = format!("{}\r\nInclude: boost.txt\r\n", current.trim_end());
+        std::fs::write(&main, joined).map_err(|e| format!("Can't write config.txt: {e}"))?;
+    }
+    let path = cfg.join("boost.txt");
+    let text = boost_text(percent);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&path, text).map_err(|e| format!("Can't write boost.txt: {e}"))?;
+    }
+    Ok(())
+}
+
+fn apply_now() {
+    S.with(|s| {
+        s.write_pending.set(false);
+        let r = write_config(s.percent.get());
+        *s.status.borrow_mut() = r.err().unwrap_or_default();
+        let hwnd = s.hwnd.get();
+        unsafe {
+            KillTimer(hwnd, TIMER_WRITE);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    });
+}
+
+/// Updates the value. While dragging, writes are throttled so Equalizer APO
+/// doesn't reload on every mouse move.
+fn set_percent(p: i32, immediate: bool) {
+    let p = p.clamp(MIN, MAX);
+    S.with(|s| {
+        let hwnd = s.hwnd.get();
+        if p != s.percent.get() {
+            s.percent.set(p);
+            reg_set_dword(REG_APP, "Percent", p as u32);
+            update_tray(false);
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+        }
+        if immediate {
+            apply_now();
+        } else if !s.write_pending.get() {
+            s.write_pending.set(true);
+            unsafe { SetTimer(hwnd, TIMER_WRITE, 120, None) };
+        }
+    });
+}
+
+// -------------------------------------------------------------------- tray
+
+fn tray_data() -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = S.with(|s| s.hwnd.get());
+    nid.uID = TRAY_ID;
+    nid
+}
+
+fn update_tray(add: bool) {
+    let mut nid = tray_data();
+    let p = S.with(|s| s.percent.get());
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = S.with(|s| if p > MIN { s.icon_on.get() } else { s.icon_off.get() });
+    let tip = if p > MIN { format!("Volume boost: {p}%") } else { "Volume boost: off".to_string() };
+    for (d, c) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+        *d = c;
+    }
+    unsafe {
+        Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+    }
+}
+
+fn remove_tray() {
+    let nid = tray_data();
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn show_menu(hwnd: HWND) {
+    let p = S.with(|s| s.percent.get());
+    unsafe {
+        let m = CreatePopupMenu();
+        for (v, label) in [(100, "Off"), (150, "150%"), (200, "200%"), (250, "250%"), (300, "300%"), (400, "400%")] {
+            let flags = MF_STRING | if p == v { MF_CHECKED } else { 0 };
+            AppendMenuW(m, flags, ID_PRESET + (v / 10) as usize, wide(label).as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        let st = MF_STRING | if startup_enabled() { MF_CHECKED } else { 0 };
+        AppendMenuW(m, st, ID_STARTUP, wide("Start with Windows").as_ptr());
+        AppendMenuW(m, MF_STRING, ID_DEVICES, wide("Choose devices…").as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit").as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null()) as usize;
+        DestroyMenu(m);
+
+        match cmd {
+            0 => {}
+            ID_STARTUP => set_startup(!startup_enabled()),
+            ID_DEVICES => {
+                if let Some(dir) = eq_apo_dir() {
+                    let exe = wide(&format!("{dir}\\DeviceSelector.exe"));
+                    ShellExecuteW(hwnd, wide("runas").as_ptr(), exe.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+            }
+            ID_QUIT => {
+                // Quitting turns the boost off so nothing stays loud by surprise.
+                S.with(|s| s.percent.set(MIN));
+                let _ = write_config(MIN);
+                DestroyWindow(hwnd);
+            }
+            c if c > ID_PRESET => set_percent(((c - ID_PRESET) * 10) as i32, true),
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------------------------- popup
+
+fn scale(hwnd: HWND) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 }
+}
+
+fn px(v: i32, k: f64) -> i32 {
+    (v as f64 * k).round() as i32
+}
+
+fn place_popup(hwnd: HWND) {
+    unsafe {
+        let mut nii: NOTIFYICONIDENTIFIER = zeroed();
+        nii.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        nii.hWnd = hwnd;
+        nii.uID = TRAY_ID;
+        let mut icon: RECT = zeroed();
+        if Shell_NotifyIconGetRect(&nii, &mut icon) != 0 {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            icon = RECT { left: pt.x, top: pt.y, right: pt.x, bottom: pt.y };
+        }
+        let anchor = POINT { x: (icon.left + icon.right) / 2, y: (icon.top + icon.bottom) / 2 };
+        let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let work = mi.rcWork;
+
+        // Move onto the right monitor first so GetDpiForWindow reports its DPI.
+        SetWindowPos(hwnd, null_mut(), anchor.x, anchor.y, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE);
+        let k = scale(hwnd);
+        let (w, h, gap) = (px(W, k), px(H, k), px(12, k));
+        let mut x = anchor.x - w / 2;
+        x = x.clamp(work.left + gap, work.right - gap - w);
+        let y = if anchor.y > (work.top + work.bottom) / 2 { work.bottom - gap - h } else { work.top + gap };
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    }
+}
+
+fn show_popup(hwnd: HWND) {
+    unsafe {
+        place_popup(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+fn hide_popup(hwnd: HWND) {
+    unsafe {
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+            S.with(|s| s.hidden_at.set(Some(Instant::now())));
+        }
+    }
+}
+
+fn track_bounds(hwnd: HWND) -> (i32, i32) {
+    let k = scale(hwnd);
+    let mut rc: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    (px(PAD, k), rc.right - px(PAD, k))
+}
+
+fn percent_from_x(hwnd: HWND, x: i32) -> i32 {
+    let (l, r) = track_bounds(hwnd);
+    let t = ((x - l) as f64 / (r - l).max(1) as f64).clamp(0.0, 1.0);
+    let p = MIN as f64 + t * (MAX - MIN) as f64;
+    ((p / 5.0).round() * 5.0) as i32
+}
+
+unsafe fn font(k: f64, pt: f64, weight: i32) -> HFONT {
+    let h = -((pt * 96.0 / 72.0) * k).round() as i32;
+    CreateFontW(h, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr())
+}
+
+unsafe fn text(dc: HDC, s: &str, mut rc: RECT, color: u32, flags: u32) {
+    SetTextColor(dc, color);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+unsafe fn fill_round(dc: HDC, rc: RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let ob = SelectObject(dc, brush);
+    let op = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let (w, h) = (rc.right, rc.bottom);
+    let dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old_bmp = SelectObject(dc, bmp);
+
+    let k = scale(hwnd);
+    let p = S.with(|s| s.percent.get());
+    let status = S.with(|s| s.status.borrow().clone());
+    let on = p > MIN;
+
+    let bg = CreateSolidBrush(BG);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    SetBkMode(dc, TRANSPARENT);
+
+    let f_title = font(k, 10.5, 600);
+    let f_sub = font(k, 9.0, 400);
+    let f_big = font(k, 20.0, 600);
+    let f_small = font(k, 8.0, 400);
+    let pad = px(PAD, k);
+
+    let old_font = SelectObject(dc, f_title);
+    text(dc, "Volume boost", RECT { left: pad, top: px(16, k), right: w, bottom: px(36, k) }, TEXT, DT_LEFT);
+    SelectObject(dc, f_sub);
+    let sub = if on { format!("+{:.1} dB, limiter on", gain_db(p)) } else { "Off".to_string() };
+    text(dc, &sub, RECT { left: pad, top: px(38, k), right: w, bottom: px(56, k) }, MUTED, DT_LEFT);
+    SelectObject(dc, f_big);
+    text(dc, &format!("{p}%"), RECT { left: 0, top: px(14, k), right: w - pad, bottom: px(52, k) }, if on { ACCENT } else { TEXT }, DT_RIGHT);
+
+    // Slider
+    let (l, r) = track_bounds(hwnd);
+    let ty = px(TRACK_Y, k);
+    let th = px(6, k).max(2);
+    let t = (p - MIN) as f64 / (MAX - MIN) as f64;
+    let tx = l + ((r - l) as f64 * t).round() as i32;
+    fill_round(dc, RECT { left: l, top: ty - th / 2, right: r, bottom: ty - th / 2 + th }, th / 2, TRACK);
+    if on {
+        fill_round(dc, RECT { left: l, top: ty - th / 2, right: tx, bottom: ty - th / 2 + th }, th / 2, ACCENT);
+    }
+    let kr = px(9, k);
+    fill_round(dc, RECT { left: tx - kr, top: ty - kr, right: tx + kr, bottom: ty + kr }, kr, TEXT);
+
+    SelectObject(dc, f_small);
+    let ly = px(TRACK_Y + 14, k);
+    let lb = px(TRACK_Y + 30, k);
+    for v in [100, 200, 300, 400] {
+        let x = l + ((r - l) as f64 * (v - MIN) as f64 / (MAX - MIN) as f64).round() as i32;
+        let (left, right, flag) = match v {
+            100 => (x, x + px(60, k), DT_LEFT),
+            400 => (x - px(60, k), x, DT_RIGHT),
+            _ => (x - px(30, k), x + px(30, k), DT_CENTER),
+        };
+        text(dc, &format!("{v}%"), RECT { left, top: ly, right, bottom: lb }, FAINT, flag);
+    }
+    if !status.is_empty() {
+        text(dc, &status, RECT { left: pad, top: h - px(22, k), right: w - pad, bottom: h - px(6, k) }, WARN, DT_LEFT | DT_END_ELLIPSIS);
+    }
+
+    SelectObject(dc, old_font);
+    for f in [f_title, f_sub, f_big, f_small] {
+        DeleteObject(f);
+    }
+    BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+// ---------------------------------------------------------------- wndproc
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            match lp as u32 {
+                WM_LBUTTONUP => {
+                    // A click on the icon while the popup is open first hides it
+                    // through deactivation; don't reopen it straight away.
+                    let recent = S.with(|s| s.hidden_at.get()).map_or(false, |t| t.elapsed().as_millis() < 300);
+                    if IsWindowVisible(hwnd) != 0 {
+                        hide_popup(hwnd);
+                    } else if !recent {
+                        show_popup(hwnd);
+                    }
+                }
+                WM_RBUTTONUP => {
+                    hide_popup(hwnd);
+                    show_menu(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_SHOW_POPUP => {
+            show_popup(hwnd);
+            0
+        }
+        WM_ACTIVATE => {
+            if wp & 0xffff == 0 {
+                hide_popup(hwnd);
+            }
+            0
+        }
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN => {
+            let x = (lp & 0xffff) as i16 as i32;
+            S.with(|s| s.dragging.set(true));
+            SetCapture(hwnd);
+            set_percent(percent_from_x(hwnd, x), false);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if S.with(|s| s.dragging.get()) {
+                let x = (lp & 0xffff) as i16 as i32;
+                set_percent(percent_from_x(hwnd, x), false);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if S.with(|s| s.dragging.replace(false)) {
+                ReleaseCapture();
+                apply_now();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            S.with(|s| s.dragging.set(false));
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = hiword(wp) as i16 as i32;
+            let p = S.with(|s| s.percent.get());
+            let step = if delta > 0 { 10 } else { -10 };
+            set_percent(((p + step) / 10) * 10, false);
+            0
+        }
+        WM_KEYDOWN => {
+            let p = S.with(|s| s.percent.get());
+            match wp as u32 {
+                0x25 | 0x28 => set_percent(p - 5, true), // left, down
+                0x27 | 0x26 => set_percent(p + 5, true), // right, up
+                0x24 => set_percent(MIN, true),          // home
+                0x23 => set_percent(MAX, true),          // end
+                0x1B => hide_popup(hwnd),                // esc
+                _ => {}
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_WRITE => {
+            apply_now();
+            0
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_DESTROY => {
+            remove_tray();
+            PostQuitMessage(0);
+            0
+        }
+        _ => {
+            if msg != 0 && msg == S.with(|s| s.taskbar_created.get()) {
+                // Explorer restarted: put the icon back.
+                update_tray(true);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+fn main() {
+    unsafe {
+        let class = wide(CLASS);
+        // One copy only. A second launch just opens the first one's slider.
+        CreateMutexW(null(), 0, wide("Local\\VolumeBoostSingleton").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(class.as_ptr(), null());
+            if !other.is_null() {
+                PostMessageW(other, WM_SHOW_POPUP, 0, 0);
+            }
+            return;
+        }
+
+        let hinst = GetModuleHandleW(null());
+        let sm = GetSystemMetrics(SM_CXSMICON);
+        let load = |id: usize| LoadImageW(hinst, id as *const u16, IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR) as HICON;
+        let (icon_on, icon_off) = (load(1), load(2));
+        let big = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: big,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: icon_on,
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class.as_ptr(),
+            wide("Volume Boost").as_ptr(),
+            WS_POPUP,
+            0, 0, W, H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        // Dark, rounded Windows 11 frame with a subtle border.
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+        let round: i32 = 2;
+        DwmSetWindowAttribute(hwnd, 33, &round as *const i32 as *const c_void, 4);
+        let border: u32 = BORDER;
+        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as *const c_void, 4);
+
+        S.with(|s| {
+            s.hwnd.set(hwnd);
+            s.icon_on.set(icon_on);
+            s.icon_off.set(icon_off);
+            s.taskbar_created.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+        });
+
+        // First run: start with Windows by default.
+        if reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Percent").is_none() {
+            set_startup(true);
+            reg_set_dword(REG_APP, "Percent", MIN as u32);
+        }
+        let saved = reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Percent").unwrap_or(MIN as u32) as i32;
+        S.with(|s| s.percent.set(saved.clamp(MIN, MAX)));
+        update_tray(true);
+        apply_now();
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_text() {
+        assert_eq!(boost_text(100), "# Volume Boost: off\r\n");
+        let t = boost_text(200);
+        assert!(t.contains("VSTPlugin: Library boost_limiter.dll Gain 0.50172"), "{t}");
+        assert!(boost_text(400).contains("Gain 1.00000"));
+    }
+}
