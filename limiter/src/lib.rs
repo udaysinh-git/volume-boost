@@ -484,7 +484,7 @@ mod tests {
         let quiet = Compressor::curve_db(-50.0, 1.0);
         let loud = Compressor::curve_db(-3.0, 1.0);
         assert!((quiet - 10.0).abs() < 1e-3, "{quiet}");
-        assert!(loud < -5.0, "{loud}");
+        assert!(loud < -2.0, "{loud}"); // -3 dBFS in: 12.75 dB reduction, 10 dB makeup
         assert_eq!(Compressor::curve_db(-3.0, 0.0), 0.0);
     }
 
