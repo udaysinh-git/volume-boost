@@ -286,8 +286,11 @@ fn show_menu(hwnd: HWND) {
             ID_STARTUP => set_startup(!startup_enabled()),
             ID_DEVICES => {
                 if let Some(dir) = eq_apo_dir() {
+                    // It loads its Qt plugins from "qt" relative to the working
+                    // directory, so it must start in its own folder.
                     let exe = wide(&format!("{dir}\\DeviceSelector.exe"));
-                    ShellExecuteW(hwnd, wide("runas").as_ptr(), exe.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                    let cwd = wide(&dir);
+                    ShellExecuteW(hwnd, wide("runas").as_ptr(), exe.as_ptr(), null(), cwd.as_ptr(), SW_SHOWNORMAL);
                 }
             }
             ID_QUIT => {
