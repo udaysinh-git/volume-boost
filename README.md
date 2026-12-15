@@ -101,3 +101,5 @@ Builds run on GitHub Actions (`build` workflow, started by hand). It runs the te
 - `tools/make_icons.py`: draws the tray icons and packs the mode icons. `tools/render_mode_icons.js` renders the Lucide icons it packs.
 - `tools/valorant/`: the footstep analysis behind Game mode.
 - `install.ps1`: installer.
+
+Mode icons are from [Lucide](https://lucide.dev) (ISC license).
