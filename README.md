@@ -80,6 +80,12 @@ Equalizer APO watches its config folder, so a new `boost.txt` takes effect withi
 - A warning line at the bottom of the popup means `boost.txt` couldn't be written or the plugin is missing. Rerun `install.ps1`.
 - Replacing the plugin while audio is playing can fail because `audiodg.exe` holds the DLL. `install.ps1` restarts the audio service and tries again.
 
+### The boost stops on one device
+
+Other audio software can rewrite a device's effect slots and drop Equalizer APO. Nahimic did this to a USB headset here. The guard in `tools/apo-guard` fixes it: it watches the audio device settings in the registry, puts Equalizer APO back on the devices you chose in Device Selector, and restarts the audio service so the change applies.
+
+Install it with `powershell -ExecutionPolicy Bypass -File tools\apo-guard\install-guard.ps1`. It builds `ApoGuard.exe` with the C# compiler that ships with Windows, copies it to `C:\Program Files\VolumeBoost` and registers an elevated logon task named "Volume Boost APO Guard". It stops after 3 repairs in 10 minutes so two programs cannot fight forever. The log is `C:\ProgramData\VolumeBoost\apo-guard.log`.
+
 ## Testing without a device
 
 Equalizer APO's `Benchmark.exe` runs the current config over a file:
