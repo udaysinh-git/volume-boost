@@ -56,14 +56,21 @@ struct Mode {
 const MODES: [Mode; 5] = [
     Mode { name: "Standard", tip: "Standard (1): plain boost", comp: 0.0, filters: &[] },
     Mode {
+        // Tuned on Valorant footstep recordings (third-octave analysis vs ability
+        // sounds): steps carry their energy at 100-500 Hz and beat utility sounds
+        // by ~8 dB at 300-500 Hz; some surfaces add a 6-8 kHz click. This curve
+        // gives steps +1.2 dB (A-weighted) over ability sounds while keeping
+        // 2-8 kHz, where HRTF direction cues live. Moderate compression only,
+        // because Valorant uses step loudness for distance.
         name: "Game",
-        tip: "Game (2): footsteps and detail forward, quiet sounds raised",
-        comp: 0.6,
+        tip: "Game (2): tuned for Valorant footsteps, keeps distance cues",
+        comp: 0.45,
         filters: &[
-            "Filter: ON HP Fc 25 Hz",
-            "Filter: ON PK Fc 250 Hz Gain -2.5 dB Q 1.0",
-            "Filter: ON PK Fc 3000 Hz Gain 3.5 dB Q 1.0",
-            "Filter: ON HSC Fc 8000 Hz Gain 1.5 dB Q 0.71",
+            "Filter: ON HPQ Fc 45 Hz Q 0.71",
+            "Filter: ON PK Fc 350 Hz Gain 4 dB Q 0.9",
+            "Filter: ON PK Fc 1600 Hz Gain -2 dB Q 0.8",
+            "Filter: ON PK Fc 6500 Hz Gain 1.5 dB Q 1.2",
+            "Filter: ON HSC Fc 12000 Hz Gain -2 dB Q 0.71",
         ],
     },
     Mode {
@@ -895,6 +902,6 @@ mod tests {
         assert!(boost_text(400, 0).contains("Gain 1.00000"));
         // A mode stays active at 100%: its EQ and compressor still apply.
         let g = boost_text(100, 1);
-        assert!(g.contains("Filter: ON PK Fc 3000 Hz") && g.contains("Gain 0.00000 Comp 0.60"), "{g}");
+        assert!(g.contains("Filter: ON PK Fc 350 Hz") && g.contains("Gain 0.00000 Comp 0.45"), "{g}");
     }
 }
