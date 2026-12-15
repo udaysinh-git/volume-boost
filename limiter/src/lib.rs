@@ -7,8 +7,11 @@
 //! Parameters (normalized 0..1, as Equalizer APO passes them):
 //!   Gain: 0..1 maps to 0..+12 dB of boost.
 //!   Comp: 0..1 amount of compression (raises quiet parts, tames loud ones).
+//!   Punch: 0..1 transient lift, up to +10 dB on the attack of short sounds.
+//!   Dir: 0..1 widens the left/right level difference above 1 kHz. Timing
+//!        between the ears is left alone, so game HRTF cues stay intact.
 //!
-//! Signal path: gain -> compressor -> look-ahead limiter.
+//! Signal path: gain -> compressor -> punch -> dir -> look-ahead limiter.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -43,6 +46,112 @@ const COMP_MAX_RATIO_EXTRA: f32 = 3.0; // ratio = 1 + 3 * amount, so up to 4:1
 const COMP_MAX_MAKEUP_DB: f32 = 10.0;
 const COMP_ATTACK_S: f32 = 0.008;
 const COMP_RELEASE_S: f32 = 0.25;
+
+const PUNCH_MAX_DB: f32 = 10.0;
+const DIR_FC: f32 = 1000.0;
+const DIR_MAX_DB: f32 = 10.0;
+const DIR_MAX_STRENGTH: f32 = 2.0; // Dir 1.0 = difference pushed out 2x
+
+const PARAMS: [&str; 4] = ["Gain", "Comp", "Punch", "Dir"];
+
+fn coeff(seconds: f32, sr: f32) -> f32 {
+    (-1.0 / (seconds * sr)).exp()
+}
+
+fn valid_sr(sample_rate: f32) -> f32 {
+    if sample_rate.is_finite() && sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+}
+
+/// Transient shaper: compares a fast and a slow envelope of the linked peak
+/// and lifts the gain while the fast one leads, i.e. on attacks.
+struct Punch {
+    fast: f32,
+    slow: f32,
+    fa: f32,
+    sa: f32,
+    rel: f32,
+}
+
+impl Punch {
+    fn new(sr: f32) -> Self {
+        let mut p = Punch { fast: 0.0, slow: 0.0, fa: 0.0, sa: 0.0, rel: 0.0 };
+        p.configure(sr);
+        p
+    }
+    fn configure(&mut self, sr: f32) {
+        let sr = valid_sr(sr);
+        self.fa = coeff(0.001, sr);
+        self.sa = coeff(0.025, sr);
+        self.rel = coeff(0.04, sr);
+        self.fast = 0.0;
+        self.slow = 0.0;
+    }
+    #[inline]
+    fn tick(&mut self, frame: &mut [f32; CHANNELS], amount: f32) {
+        if amount <= 0.0 {
+            return;
+        }
+        let mut pk = 0.0f32;
+        for &s in frame.iter() {
+            pk = pk.max(s.abs());
+        }
+        let c = if pk > self.fast { self.fa } else { self.rel };
+        self.fast = c * self.fast + (1.0 - c) * pk;
+        let c = if pk > self.slow { self.sa } else { self.rel };
+        self.slow = c * self.slow + (1.0 - c) * pk;
+        let db = (20.0 * ((self.fast + 1e-6) / (self.slow + 1e-6)).log10()).max(0.0) * amount;
+        let g = 10f32.powf(db.min(PUNCH_MAX_DB * amount) / 20.0);
+        for s in frame.iter_mut() {
+            *s *= g;
+        }
+    }
+}
+
+/// Interaural level expander on channels 0 (L) and 1 (R). Splits each side
+/// at 1 kHz, follows the level of the highs on each side and pushes the two
+/// further apart. Lows and all timing pass through untouched.
+struct Dir {
+    lp: [f32; 2],
+    env: [f32; 2],
+    a_lp: f32,
+    att: f32,
+    rel: f32,
+}
+
+impl Dir {
+    fn new(sr: f32) -> Self {
+        let mut d = Dir { lp: [0.0; 2], env: [0.0; 2], a_lp: 0.0, att: 0.0, rel: 0.0 };
+        d.configure(sr);
+        d
+    }
+    fn configure(&mut self, sr: f32) {
+        let sr = valid_sr(sr);
+        self.a_lp = (-2.0 * std::f32::consts::PI * DIR_FC / sr).exp();
+        self.att = coeff(0.005, sr);
+        self.rel = coeff(0.06, sr);
+        self.lp = [0.0; 2];
+        self.env = [0.0; 2];
+    }
+    #[inline]
+    fn tick(&mut self, frame: &mut [f32; CHANNELS], amount: f32) {
+        if amount <= 0.0 {
+            return;
+        }
+        let mut hi = [0.0f32; 2];
+        for c in 0..2 {
+            self.lp[c] = self.a_lp * self.lp[c] + (1.0 - self.a_lp) * frame[c];
+            hi[c] = frame[c] - self.lp[c];
+            let a = hi[c].abs();
+            let k = if a > self.env[c] { self.att } else { self.rel };
+            self.env[c] = k * self.env[c] + (1.0 - k) * a;
+        }
+        let diff = (20.0 * ((self.env[0] + 1e-7) / (self.env[1] + 1e-7)).log10()).clamp(-30.0, 30.0);
+        let g = (diff * amount * DIR_MAX_STRENGTH / 2.0).clamp(-DIR_MAX_DB, DIR_MAX_DB);
+        let gl = 10f32.powf(g / 20.0);
+        frame[0] = self.lp[0] + hi[0] * gl;
+        frame[1] = self.lp[1] + hi[1] / gl;
+    }
+}
 
 type Dispatcher = extern "C" fn(*mut AEffect, i32, i32, isize, *mut c_void, f32) -> isize;
 type Process = extern "C" fn(*mut AEffect, *mut *mut f32, *mut *mut f32, i32);
@@ -85,7 +194,11 @@ struct Plugin {
     effect: AEffect,
     gain_param: f32,
     comp_param: f32,
+    punch_param: f32,
+    dir_param: f32,
     comp: Compressor,
+    punch: Punch,
+    dir: Dir,
     limiter: Limiter,
 }
 
@@ -297,20 +410,25 @@ extern "C" fn dispatcher(effect: *mut AEffect, opcode: i32, index: i32, _value: 
             }
             EFF_SET_SAMPLE_RATE => {
                 p.comp.configure(opt);
+                p.punch.configure(opt);
+                p.dir.configure(opt);
                 p.limiter.configure(opt);
                 p.effect.initial_delay = p.limiter.look as i32;
                 0
             }
             EFF_MAINS_CHANGED => {
                 p.comp.env_db = -120.0;
+                let sr = p.limiter.sample_rate;
+                p.punch.configure(sr);
+                p.dir.configure(sr);
                 p.limiter.reset();
                 0
             }
-            EFF_GET_PARAM_NAME if index == 0 || index == 1 => {
-                write_str(ptr, 8, if index == 0 { "Gain" } else { "Comp" });
+            EFF_GET_PARAM_NAME if (0..PARAMS.len() as i32).contains(&index) => {
+                write_str(ptr, 8, PARAMS[index as usize]);
                 0
             }
-            EFF_GET_PARAM_LABEL if index == 0 || index == 1 => {
+            EFF_GET_PARAM_LABEL if (0..PARAMS.len() as i32).contains(&index) => {
                 write_str(ptr, 8, if index == 0 { "dB" } else { "%" });
                 0
             }
@@ -318,8 +436,9 @@ extern "C" fn dispatcher(effect: *mut AEffect, opcode: i32, index: i32, _value: 
                 write_str(ptr, 8, &format!("{:.1}", p.gain_param.clamp(0.0, 1.0) * MAX_GAIN_DB));
                 0
             }
-            EFF_GET_PARAM_DISPLAY if index == 1 => {
-                write_str(ptr, 8, &format!("{:.0}", p.comp_param * 100.0));
+            EFF_GET_PARAM_DISPLAY if (1..PARAMS.len() as i32).contains(&index) => {
+                let v = [p.comp_param, p.punch_param, p.dir_param][index as usize - 1];
+                write_str(ptr, 8, &format!("{:.0}", v * 100.0));
                 0
             }
             EFF_CAN_BE_AUTOMATED => 1,
@@ -349,6 +468,8 @@ extern "C" fn set_parameter(effect: *mut AEffect, index: i32, value: f32) {
                 match index {
                     0 => p.gain_param = value.clamp(0.0, 1.0),
                     1 => p.comp_param = value.clamp(0.0, 1.0),
+                    2 => p.punch_param = value.clamp(0.0, 1.0),
+                    3 => p.dir_param = value.clamp(0.0, 1.0),
                     _ => {}
                 }
             }
@@ -361,6 +482,8 @@ extern "C" fn get_parameter(effect: *mut AEffect, index: i32) -> f32 {
         match plugin(effect) {
             Some(p) if index == 0 => p.gain_param,
             Some(p) if index == 1 => p.comp_param,
+            Some(p) if index == 2 => p.punch_param,
+            Some(p) if index == 3 => p.dir_param,
             _ => 0.0,
         }
     }
@@ -374,6 +497,7 @@ extern "C" fn process_replacing(effect: *mut AEffect, inputs: *mut *mut f32, out
         }
         let gain = gain_linear(p.gain_param);
         let amount = p.comp_param;
+        let (punch, dir) = (p.punch_param, p.dir_param);
         let mut ins = [ptr::null_mut::<f32>(); CHANNELS];
         let mut outs = [ptr::null_mut::<f32>(); CHANNELS];
         for c in 0..CHANNELS {
@@ -388,6 +512,8 @@ extern "C" fn process_replacing(effect: *mut AEffect, inputs: *mut *mut f32, out
                 }
             }
             p.comp.tick(&mut frame, amount);
+            p.punch.tick(&mut frame, punch);
+            p.dir.tick(&mut frame, dir);
             p.limiter.tick(&mut frame);
             for c in 0..CHANNELS {
                 if !outs[c].is_null() {
@@ -411,7 +537,7 @@ pub extern "C" fn VSTPluginMain(_host: HostCallback) -> *mut AEffect {
             set_parameter,
             get_parameter,
             num_programs: 0,
-            num_params: 2,
+            num_params: PARAMS.len() as i32,
             num_inputs: CHANNELS as i32,
             num_outputs: CHANNELS as i32,
             flags: FLAG_CAN_REPLACING,
@@ -431,7 +557,11 @@ pub extern "C" fn VSTPluginMain(_host: HostCallback) -> *mut AEffect {
         },
         gain_param: 0.0,
         comp_param: 0.0,
+        punch_param: 0.0,
+        dir_param: 0.0,
         comp: Compressor::new(48000.0),
+        punch: Punch::new(48000.0),
+        dir: Dir::new(48000.0),
         limiter: Limiter::new(48000.0),
     });
     let raw = Box::into_raw(plugin);
@@ -486,6 +616,66 @@ mod tests {
         assert!((quiet - 10.0).abs() < 1e-3, "{quiet}");
         assert!(loud < -2.0, "{loud}"); // -3 dBFS in: 12.75 dB reduction, 10 dB makeup
         assert_eq!(Compressor::curve_db(-3.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn dir_widens_level_difference_and_keeps_lows() {
+        let sr = 48000.0;
+        let mut d = Dir::new(sr);
+        let (mut il, mut ir, mut ol, mut or) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..48000 {
+            let t = i as f32 / sr;
+            let s = (t * 4000.0 * std::f32::consts::TAU).sin();
+            let mut f = [0.0f32; CHANNELS];
+            f[0] = s * 0.5; // source on the left: left louder
+            f[1] = s * 0.25;
+            if i > 4800 {
+                il += (f[0] * f[0]) as f64;
+                ir += (f[1] * f[1]) as f64;
+            }
+            d.tick(&mut f, 0.8);
+            if i > 4800 {
+                ol += (f[0] * f[0]) as f64;
+                or += (f[1] * f[1]) as f64;
+            }
+        }
+        let before = 10.0 * (il / ir).log10();
+        let after = 10.0 * (ol / or).log10();
+        assert!(after > before + 3.0, "{before} -> {after}");
+
+        // A centred low tone stays as it was.
+        let mut d = Dir::new(sr);
+        let mut worst = 0.0f32;
+        for i in 0..48000 {
+            let s = (i as f32 / sr * 60.0 * std::f32::consts::TAU).sin() * 0.5;
+            let mut f = [0.0f32; CHANNELS];
+            f[0] = s;
+            f[1] = s;
+            d.tick(&mut f, 1.0);
+            if i > 4800 {
+                worst = worst.max((f[0] - f[1]).abs());
+            }
+        }
+        assert!(worst < 1e-4, "{worst}");
+    }
+
+    #[test]
+    fn punch_lifts_attacks_only() {
+        let mut p = Punch::new(48000.0);
+        let mut first = 0.0f32;
+        let mut late = 0.0f32;
+        for i in 0..9600 {
+            let mut f = [if i < 9600 { 0.3 } else { 0.0 }; CHANNELS];
+            p.tick(&mut f, 1.0);
+            if i == 48 {
+                first = f[0];
+            }
+            if i == 9000 {
+                late = f[0];
+            }
+        }
+        assert!(first > 0.45, "attack {first}");
+        assert!((late - 0.3).abs() < 0.01, "sustain {late}");
     }
 
     #[test]

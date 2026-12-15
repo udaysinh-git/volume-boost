@@ -50,26 +50,32 @@ struct Mode {
     name: &'static str,
     tip: &'static str,
     comp: f32,
+    punch: f32,
+    dir: f32,
     filters: &'static [&'static str],
 }
 
 const MODES: [Mode; 5] = [
-    Mode { name: "Standard", tip: "Standard (1): plain boost", comp: 0.0, filters: &[] },
+    Mode { name: "Standard", tip: "Standard (1): plain boost", comp: 0.0, punch: 0.0, dir: 0.0, filters: &[] },
     Mode {
-        // Tuned on Valorant footstep recordings (third-octave analysis vs ability
-        // sounds): steps carry their energy at 100-500 Hz and beat utility sounds
-        // by ~8 dB at 300-500 Hz; some surfaces add a 6-8 kHz click. This curve
-        // gives steps +1.2 dB (A-weighted) over ability sounds while keeping
-        // 2-8 kHz, where HRTF direction cues live. Moderate compression only,
+        // Tuned on Valorant footstep recordings (tools/valorant). Steps carry
+        // their weight at 100-500 Hz; direction is carried by the game's HRTF,
+        // mostly as level and spectral differences above 1 kHz. So: a little
+        // body, presence for clarity, Punch to sharpen each step and Dir to
+        // push the left/right level difference out about 1.5x (measured: highs
+        // 5.0 -> 8.1 dB and 8.5 -> 13.1 dB on two directional clips). Timing
+        // between the ears is never touched. Compression stays moderate
         // because Valorant uses step loudness for distance.
         name: "Game",
-        tip: "Game (2): tuned for Valorant footsteps, keeps distance cues",
-        comp: 0.45,
+        tip: "Game (2): Valorant footsteps, sharper and more directional",
+        comp: 0.4,
+        punch: 0.8,
+        dir: 0.75,
         filters: &[
             "Filter: ON HPQ Fc 45 Hz Q 0.71",
-            "Filter: ON PK Fc 350 Hz Gain 4 dB Q 0.9",
-            "Filter: ON PK Fc 1600 Hz Gain -2 dB Q 0.8",
-            "Filter: ON PK Fc 6500 Hz Gain 1.5 dB Q 1.2",
+            "Filter: ON PK Fc 350 Hz Gain 2.5 dB Q 0.9",
+            "Filter: ON PK Fc 3500 Hz Gain 2.5 dB Q 1.0",
+            "Filter: ON PK Fc 6500 Hz Gain 2 dB Q 1.2",
             "Filter: ON HSC Fc 12000 Hz Gain -2 dB Q 0.71",
         ],
     },
@@ -77,6 +83,8 @@ const MODES: [Mode; 5] = [
         name: "Voice",
         tip: "Voice (3): calls and voice chat, clearer speech, even levels",
         comp: 0.8,
+        punch: 0.0,
+        dir: 0.0,
         filters: &[
             "Filter: ON HPQ Fc 90 Hz Q 0.71",
             "Filter: ON PK Fc 300 Hz Gain -2 dB Q 1.0",
@@ -88,6 +96,8 @@ const MODES: [Mode; 5] = [
         name: "Movie",
         tip: "Movie (4): dialogue lifted, explosions kept in check",
         comp: 0.7,
+        punch: 0.0,
+        dir: 0.25,
         filters: &[
             "Filter: ON LSC Fc 80 Hz Gain 2 dB Q 0.71",
             "Filter: ON PK Fc 2200 Hz Gain 3 dB Q 0.8",
@@ -97,6 +107,8 @@ const MODES: [Mode; 5] = [
         name: "Music",
         tip: "Music (5): a little more bass and air",
         comp: 0.15,
+        punch: 0.0,
+        dir: 0.0,
         filters: &[
             "Filter: ON LSC Fc 105 Hz Gain 3.5 dB Q 0.71",
             "Filter: ON HSC Fc 10000 Hz Gain 2.5 dB Q 0.71",
@@ -242,7 +254,7 @@ fn gain_db(percent: i32) -> f64 {
 
 fn boost_text(percent: i32, mode: usize) -> String {
     let m = &MODES[mode.min(MODES.len() - 1)];
-    if percent <= MIN && m.comp == 0.0 && m.filters.is_empty() {
+    if percent <= MIN && m.comp == 0.0 && m.punch == 0.0 && m.dir == 0.0 && m.filters.is_empty() {
         return "# Volume Boost: off\r\n".to_string();
     }
     let norm = (gain_db(percent.max(MIN)) / MAX_GAIN_DB).clamp(0.0, 1.0);
@@ -251,7 +263,10 @@ fn boost_text(percent: i32, mode: usize) -> String {
         t.push_str(f);
         t.push_str("\r\n");
     }
-    t.push_str(&format!("VSTPlugin: Library {PLUGIN} Gain {norm:.5} Comp {:.2}\r\n", m.comp));
+    t.push_str(&format!(
+        "VSTPlugin: Library {PLUGIN} Gain {norm:.5} Comp {:.2} Punch {:.2} Dir {:.2}\r\n",
+        m.comp, m.punch, m.dir
+    ));
     t
 }
 
@@ -898,10 +913,10 @@ mod tests {
     fn config_text() {
         assert_eq!(boost_text(100, 0), "# Volume Boost: off\r\n");
         let t = boost_text(200, 0);
-        assert!(t.contains("VSTPlugin: Library boost_limiter.dll Gain 0.50172 Comp 0.00"), "{t}");
+        assert!(t.contains("VSTPlugin: Library boost_limiter.dll Gain 0.50172 Comp 0.00 Punch 0.00 Dir 0.00"), "{t}");
         assert!(boost_text(400, 0).contains("Gain 1.00000"));
         // A mode stays active at 100%: its EQ and compressor still apply.
         let g = boost_text(100, 1);
-        assert!(g.contains("Filter: ON PK Fc 350 Hz") && g.contains("Gain 0.00000 Comp 0.45"), "{g}");
+        assert!(g.contains("Filter: ON PK Fc 3500 Hz") && g.contains("Gain 0.00000 Comp 0.40 Punch 0.80 Dir 0.75"), "{g}");
     }
 }
