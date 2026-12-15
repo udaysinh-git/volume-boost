@@ -37,10 +37,10 @@ const LOOKAHEAD_S: f32 = 0.002;
 const RELEASE_S: f32 = 0.12;
 const MAX_LOOKAHEAD: usize = 2048; // enough for 2 ms at 768 kHz
 
-const COMP_THRESHOLD_DB: f32 = -24.0;
+const COMP_THRESHOLD_DB: f32 = -20.0;
 const COMP_KNEE_DB: f32 = 6.0;
 const COMP_MAX_RATIO_EXTRA: f32 = 3.0; // ratio = 1 + 3 * amount, so up to 4:1
-const COMP_MAX_MAKEUP_DB: f32 = 9.0;
+const COMP_MAX_MAKEUP_DB: f32 = 10.0;
 const COMP_ATTACK_S: f32 = 0.008;
 const COMP_RELEASE_S: f32 = 0.25;
 
@@ -480,10 +480,10 @@ mod tests {
 
     #[test]
     fn compressor_lifts_quiet_and_tames_loud() {
-        // amount 1: quiet stays near +9 dB makeup, loud gets pulled down.
+        // amount 1: quiet stays near +10 dB makeup, loud gets pulled down.
         let quiet = Compressor::curve_db(-50.0, 1.0);
         let loud = Compressor::curve_db(-3.0, 1.0);
-        assert!((quiet - 9.0).abs() < 1e-3, "{quiet}");
+        assert!((quiet - 10.0).abs() < 1e-3, "{quiet}");
         assert!(loud < -5.0, "{loud}");
         assert_eq!(Compressor::curve_db(-3.0, 0.0), 0.0);
     }
