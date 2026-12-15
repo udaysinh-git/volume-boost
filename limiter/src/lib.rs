@@ -6,6 +6,9 @@
 //!
 //! Parameters (normalized 0..1, as Equalizer APO passes them):
 //!   Gain: 0..1 maps to 0..+12 dB of boost.
+//!   Comp: 0..1 amount of compression (raises quiet parts, tames loud ones).
+//!
+//! Signal path: gain -> compressor -> look-ahead limiter.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -33,6 +36,13 @@ const CEILING: f32 = 0.891_250_9; // -1 dBFS
 const LOOKAHEAD_S: f32 = 0.002;
 const RELEASE_S: f32 = 0.12;
 const MAX_LOOKAHEAD: usize = 2048; // enough for 2 ms at 768 kHz
+
+const COMP_THRESHOLD_DB: f32 = -24.0;
+const COMP_KNEE_DB: f32 = 6.0;
+const COMP_MAX_RATIO_EXTRA: f32 = 3.0; // ratio = 1 + 3 * amount, so up to 4:1
+const COMP_MAX_MAKEUP_DB: f32 = 9.0;
+const COMP_ATTACK_S: f32 = 0.008;
+const COMP_RELEASE_S: f32 = 0.25;
 
 type Dispatcher = extern "C" fn(*mut AEffect, i32, i32, isize, *mut c_void, f32) -> isize;
 type Process = extern "C" fn(*mut AEffect, *mut *mut f32, *mut *mut f32, i32);
@@ -74,7 +84,65 @@ pub struct AEffect {
 struct Plugin {
     effect: AEffect,
     gain_param: f32,
+    comp_param: f32,
+    comp: Compressor,
     limiter: Limiter,
+}
+
+/// Feed-forward peak compressor, all channels linked.
+struct Compressor {
+    env_db: f32,
+    attack: f32,
+    release: f32,
+}
+
+impl Compressor {
+    fn new(sample_rate: f32) -> Self {
+        let mut c = Compressor { env_db: -120.0, attack: 0.0, release: 0.0 };
+        c.configure(sample_rate);
+        c
+    }
+
+    fn configure(&mut self, sample_rate: f32) {
+        let sr = if sample_rate.is_finite() && sample_rate >= 8000.0 { sample_rate } else { 48000.0 };
+        self.attack = 1.0 - (-1.0 / (COMP_ATTACK_S * sr)).exp();
+        self.release = 1.0 - (-1.0 / (COMP_RELEASE_S * sr)).exp();
+        self.env_db = -120.0;
+    }
+
+    /// Static curve: gain change in dB for a level in dB, soft knee.
+    fn curve_db(level_db: f32, amount: f32) -> f32 {
+        let ratio = 1.0 + COMP_MAX_RATIO_EXTRA * amount;
+        let slope = 1.0 - 1.0 / ratio;
+        let over = level_db - COMP_THRESHOLD_DB;
+        let half = COMP_KNEE_DB / 2.0;
+        let reduction = if over <= -half {
+            0.0
+        } else if over >= half {
+            slope * over
+        } else {
+            slope * (over + half) * (over + half) / (2.0 * COMP_KNEE_DB)
+        };
+        amount * COMP_MAX_MAKEUP_DB - reduction
+    }
+
+    #[inline]
+    fn tick(&mut self, frame: &mut [f32; CHANNELS], amount: f32) {
+        if amount <= 0.0 {
+            return;
+        }
+        let mut peak = 0.0f32;
+        for &s in frame.iter() {
+            peak = peak.max(s.abs());
+        }
+        let level_db = if peak > 1e-6 { 20.0 * peak.log10() } else { -120.0 };
+        let coeff = if level_db > self.env_db { self.attack } else { self.release };
+        self.env_db += (level_db - self.env_db) * coeff;
+        let g = 10f32.powf(Self::curve_db(self.env_db, amount) / 20.0);
+        for s in frame.iter_mut() {
+            *s *= g;
+        }
+    }
 }
 
 struct Limiter {
@@ -228,24 +296,30 @@ extern "C" fn dispatcher(effect: *mut AEffect, opcode: i32, index: i32, _value: 
                 1
             }
             EFF_SET_SAMPLE_RATE => {
+                p.comp.configure(opt);
                 p.limiter.configure(opt);
                 p.effect.initial_delay = p.limiter.look as i32;
                 0
             }
             EFF_MAINS_CHANGED => {
+                p.comp.env_db = -120.0;
                 p.limiter.reset();
                 0
             }
-            EFF_GET_PARAM_NAME if index == 0 => {
-                write_str(ptr, 8, "Gain");
+            EFF_GET_PARAM_NAME if index == 0 || index == 1 => {
+                write_str(ptr, 8, if index == 0 { "Gain" } else { "Comp" });
                 0
             }
-            EFF_GET_PARAM_LABEL if index == 0 => {
-                write_str(ptr, 8, "dB");
+            EFF_GET_PARAM_LABEL if index == 0 || index == 1 => {
+                write_str(ptr, 8, if index == 0 { "dB" } else { "%" });
                 0
             }
             EFF_GET_PARAM_DISPLAY if index == 0 => {
                 write_str(ptr, 8, &format!("{:.1}", p.gain_param.clamp(0.0, 1.0) * MAX_GAIN_DB));
+                0
+            }
+            EFF_GET_PARAM_DISPLAY if index == 1 => {
+                write_str(ptr, 8, &format!("{:.0}", p.comp_param * 100.0));
                 0
             }
             EFF_CAN_BE_AUTOMATED => 1,
@@ -271,8 +345,12 @@ extern "C" fn dispatcher(effect: *mut AEffect, opcode: i32, index: i32, _value: 
 extern "C" fn set_parameter(effect: *mut AEffect, index: i32, value: f32) {
     unsafe {
         if let Some(p) = plugin(effect) {
-            if index == 0 && value.is_finite() {
-                p.gain_param = value.clamp(0.0, 1.0);
+            if value.is_finite() {
+                match index {
+                    0 => p.gain_param = value.clamp(0.0, 1.0),
+                    1 => p.comp_param = value.clamp(0.0, 1.0),
+                    _ => {}
+                }
             }
         }
     }
@@ -282,6 +360,7 @@ extern "C" fn get_parameter(effect: *mut AEffect, index: i32) -> f32 {
     unsafe {
         match plugin(effect) {
             Some(p) if index == 0 => p.gain_param,
+            Some(p) if index == 1 => p.comp_param,
             _ => 0.0,
         }
     }
@@ -294,6 +373,7 @@ extern "C" fn process_replacing(effect: *mut AEffect, inputs: *mut *mut f32, out
             return;
         }
         let gain = gain_linear(p.gain_param);
+        let amount = p.comp_param;
         let mut ins = [ptr::null_mut::<f32>(); CHANNELS];
         let mut outs = [ptr::null_mut::<f32>(); CHANNELS];
         for c in 0..CHANNELS {
@@ -307,6 +387,7 @@ extern "C" fn process_replacing(effect: *mut AEffect, inputs: *mut *mut f32, out
                     frame[c] = *ins[c].add(i) * gain;
                 }
             }
+            p.comp.tick(&mut frame, amount);
             p.limiter.tick(&mut frame);
             for c in 0..CHANNELS {
                 if !outs[c].is_null() {
@@ -330,7 +411,7 @@ pub extern "C" fn VSTPluginMain(_host: HostCallback) -> *mut AEffect {
             set_parameter,
             get_parameter,
             num_programs: 0,
-            num_params: 1,
+            num_params: 2,
             num_inputs: CHANNELS as i32,
             num_outputs: CHANNELS as i32,
             flags: FLAG_CAN_REPLACING,
@@ -349,6 +430,8 @@ pub extern "C" fn VSTPluginMain(_host: HostCallback) -> *mut AEffect {
             future: [0; 56],
         },
         gain_param: 0.0,
+        comp_param: 0.0,
+        comp: Compressor::new(48000.0),
         limiter: Limiter::new(48000.0),
     });
     let raw = Box::into_raw(plugin);
@@ -396,6 +479,16 @@ mod tests {
     }
 
     #[test]
+    fn compressor_lifts_quiet_and_tames_loud() {
+        // amount 1: quiet stays near +9 dB makeup, loud gets pulled down.
+        let quiet = Compressor::curve_db(-50.0, 1.0);
+        let loud = Compressor::curve_db(-3.0, 1.0);
+        assert!((quiet - 9.0).abs() < 1e-3, "{quiet}");
+        assert!(loud < -5.0, "{loud}");
+        assert_eq!(Compressor::curve_db(-3.0, 0.0), 0.0);
+    }
+
+    #[test]
     fn plugin_roundtrip() {
         extern "C" fn host(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
             0
@@ -407,6 +500,11 @@ mod tests {
             ((*e).dispatcher)(e, EFF_GET_PARAM_NAME, 0, 0, name.as_mut_ptr() as *mut c_void, 0.0);
             assert_eq!(&name[..5], b"Gain\0");
             ((*e).set_parameter)(e, 0, 0.75);
+            ((*e).set_parameter)(e, 1, 0.6);
+            let mut comp = [0u8; 64];
+            ((*e).dispatcher)(e, EFF_GET_PARAM_NAME, 1, 0, comp.as_mut_ptr() as *mut c_void, 0.0);
+            assert_eq!(&comp[..5], b"Comp\0");
+            assert!((((*e).get_parameter)(e, 1) - 0.6).abs() < 1e-6);
             ((*e).dispatcher)(e, EFF_SET_SAMPLE_RATE, 0, 0, ptr::null_mut(), 44100.0);
             ((*e).dispatcher)(e, EFF_MAINS_CHANGED, 0, 1, ptr::null_mut(), 0.0);
             let mut bufs = vec![vec![0.9f32; 256]; CHANNELS];

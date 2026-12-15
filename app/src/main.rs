@@ -4,6 +4,9 @@
 //! `boost.txt` in Equalizer APO's config folder, which loads our limiter
 //! plugin (boost_limiter.dll) with the chosen gain. Equalizer APO notices the
 //! file change and reloads on its own.
+//!
+//! Modes add an EQ curve (Equalizer APO filters, before the plugin) and set
+//! how much the plugin compresses.
 #![windows_subsystem = "windows"]
 
 use std::cell::{Cell, RefCell};
@@ -19,7 +22,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows_sys::Win32::UI::Controls::{
+    TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,11 +38,64 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_POPUP: u32 = WM_APP + 2;
 const TIMER_WRITE: usize = 1;
 const TRAY_ID: u32 = 1;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
 
 const ID_PRESET: usize = 100; // 100 + percent / 10
 const ID_STARTUP: usize = 10;
 const ID_DEVICES: usize = 11;
 const ID_QUIT: usize = 12;
+const ID_MODE: usize = 200; // 200 + mode index
+
+struct Mode {
+    name: &'static str,
+    tip: &'static str,
+    comp: f32,
+    filters: &'static [&'static str],
+}
+
+const MODES: [Mode; 5] = [
+    Mode { name: "Standard", tip: "Standard (1): plain boost", comp: 0.0, filters: &[] },
+    Mode {
+        name: "Game",
+        tip: "Game (2): footsteps and detail forward, quiet sounds raised",
+        comp: 0.6,
+        filters: &[
+            "Filter: ON HP Fc 25 Hz",
+            "Filter: ON PK Fc 250 Hz Gain -2.5 dB Q 1.0",
+            "Filter: ON PK Fc 3000 Hz Gain 3.5 dB Q 1.0",
+            "Filter: ON HSC Fc 8000 Hz Gain 1.5 dB Q 0.71",
+        ],
+    },
+    Mode {
+        name: "Voice",
+        tip: "Voice (3): calls and voice chat, clearer speech, even levels",
+        comp: 0.8,
+        filters: &[
+            "Filter: ON HPQ Fc 90 Hz Q 0.71",
+            "Filter: ON PK Fc 300 Hz Gain -2 dB Q 1.0",
+            "Filter: ON PK Fc 2500 Hz Gain 4 dB Q 0.9",
+            "Filter: ON HSC Fc 9000 Hz Gain -2 dB Q 0.71",
+        ],
+    },
+    Mode {
+        name: "Movie",
+        tip: "Movie (4): dialogue lifted, explosions kept in check",
+        comp: 0.7,
+        filters: &[
+            "Filter: ON LSC Fc 80 Hz Gain 2 dB Q 0.71",
+            "Filter: ON PK Fc 2200 Hz Gain 3 dB Q 0.8",
+        ],
+    },
+    Mode {
+        name: "Music",
+        tip: "Music (5): a little more bass and air",
+        comp: 0.15,
+        filters: &[
+            "Filter: ON LSC Fc 105 Hz Gain 3.5 dB Q 0.71",
+            "Filter: ON HSC Fc 10000 Hz Gain 2.5 dB Q 0.71",
+        ],
+    },
+];
 
 const REG_APP: &str = "Software\\VolumeBoost";
 const REG_RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -45,7 +104,11 @@ const CLASS: &str = "VolumeBoostPopup";
 
 // Base layout in 96-dpi pixels.
 const W: i32 = 300;
-const H: i32 = 128;
+const H: i32 = 184;
+const MODE_Y: i32 = 122; // top of the mode buttons
+const MODE_W: i32 = 40;
+const MODE_H: i32 = 32;
+const MODE_ICON: i32 = 20;
 const PAD: i32 = 20;
 const TRACK_Y: i32 = 78;
 
@@ -60,6 +123,8 @@ const TRACK: u32 = rgb(58, 59, 64);
 const ACCENT: u32 = rgb(226, 164, 82);
 const WARN: u32 = rgb(214, 140, 110);
 const BORDER: u32 = rgb(60, 61, 66);
+const CHIP: u32 = rgb(50, 51, 56);
+const CHIP_HOVER: u32 = rgb(42, 43, 47);
 
 struct State {
     hwnd: Cell<HWND>,
@@ -71,6 +136,9 @@ struct State {
     icon_off: Cell<HICON>,
     taskbar_created: Cell<u32>,
     status: RefCell<String>,
+    mode: Cell<usize>,
+    hover: Cell<i32>,
+    tooltip: Cell<HWND>,
 }
 
 thread_local! {
@@ -84,6 +152,9 @@ thread_local! {
         icon_off: Cell::new(null_mut()),
         taskbar_created: Cell::new(0),
         status: RefCell::new(String::new()),
+        mode: Cell::new(0),
+        hover: Cell::new(-1),
+        tooltip: Cell::new(null_mut()),
     };
 }
 
@@ -162,19 +233,23 @@ fn gain_db(percent: i32) -> f64 {
     20.0 * (percent as f64 / 100.0).log10()
 }
 
-fn boost_text(percent: i32) -> String {
-    if percent <= MIN {
-        "# Volume Boost: off\r\n".to_string()
-    } else {
-        let norm = (gain_db(percent) / MAX_GAIN_DB).clamp(0.0, 1.0);
-        format!(
-            "# Volume Boost: {percent}%\r\nVSTPlugin: Library {PLUGIN} Gain {norm:.5}\r\n"
-        )
+fn boost_text(percent: i32, mode: usize) -> String {
+    let m = &MODES[mode.min(MODES.len() - 1)];
+    if percent <= MIN && m.comp == 0.0 && m.filters.is_empty() {
+        return "# Volume Boost: off\r\n".to_string();
     }
+    let norm = (gain_db(percent.max(MIN)) / MAX_GAIN_DB).clamp(0.0, 1.0);
+    let mut t = format!("# Volume Boost: {percent}%, {}\r\n", m.name);
+    for f in m.filters {
+        t.push_str(f);
+        t.push_str("\r\n");
+    }
+    t.push_str(&format!("VSTPlugin: Library {PLUGIN} Gain {norm:.5} Comp {:.2}\r\n", m.comp));
+    t
 }
 
 /// Writes boost.txt and makes sure config.txt includes it.
-fn write_config(percent: i32) -> Result<(), String> {
+fn write_config(percent: i32, mode: usize) -> Result<(), String> {
     let base = eq_apo_dir().ok_or("Equalizer APO is not installed")?;
     let cfg = std::path::Path::new(&base).join("config");
     if !std::path::Path::new(&base).join("VSTPlugins").join(PLUGIN).exists() {
@@ -187,7 +262,7 @@ fn write_config(percent: i32) -> Result<(), String> {
         std::fs::write(&main, joined).map_err(|e| format!("Can't write config.txt: {e}"))?;
     }
     let path = cfg.join("boost.txt");
-    let text = boost_text(percent);
+    let text = boost_text(percent, mode);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&path, text).map_err(|e| format!("Can't write boost.txt: {e}"))?;
     }
@@ -197,7 +272,7 @@ fn write_config(percent: i32) -> Result<(), String> {
 fn apply_now() {
     S.with(|s| {
         s.write_pending.set(false);
-        let r = write_config(s.percent.get());
+        let r = write_config(s.percent.get(), s.mode.get());
         *s.status.borrow_mut() = r.err().unwrap_or_default();
         let hwnd = s.hwnd.get();
         unsafe {
@@ -228,6 +303,19 @@ fn set_percent(p: i32, immediate: bool) {
     });
 }
 
+fn set_mode(i: usize) {
+    if i >= MODES.len() {
+        return;
+    }
+    S.with(|s| {
+        s.mode.set(i);
+        unsafe { InvalidateRect(s.hwnd.get(), null(), 0) };
+    });
+    reg_set_dword(REG_APP, "Mode", i as u32);
+    update_tray(false);
+    apply_now();
+}
+
 // -------------------------------------------------------------------- tray
 
 fn tray_data() -> NOTIFYICONDATAW {
@@ -244,7 +332,8 @@ fn update_tray(add: bool) {
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = S.with(|s| if p > MIN { s.icon_on.get() } else { s.icon_off.get() });
-    let tip = if p > MIN { format!("Volume boost: {p}%") } else { "Volume boost: off".to_string() };
+    let mode = MODES[S.with(|s| s.mode.get())].name;
+    let tip = if p > MIN { format!("Volume boost: {p}%, {mode}") } else { format!("Volume boost: off, {mode}") };
     for (d, c) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
         *d = c;
     }
@@ -267,6 +356,12 @@ fn show_menu(hwnd: HWND) {
         for (v, label) in [(100, "Off"), (150, "150%"), (200, "200%"), (250, "250%"), (300, "300%"), (400, "400%")] {
             let flags = MF_STRING | if p == v { MF_CHECKED } else { 0 };
             AppendMenuW(m, flags, ID_PRESET + (v / 10) as usize, wide(label).as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        let cur = S.with(|s| s.mode.get());
+        for (i, md) in MODES.iter().enumerate() {
+            let flags = MF_STRING | if i == cur { MF_CHECKED } else { 0 };
+            AppendMenuW(m, flags, ID_MODE + i, wide(md.name).as_ptr());
         }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         let st = MF_STRING | if startup_enabled() { MF_CHECKED } else { 0 };
@@ -296,9 +391,10 @@ fn show_menu(hwnd: HWND) {
             ID_QUIT => {
                 // Quitting turns the boost off so nothing stays loud by surprise.
                 S.with(|s| s.percent.set(MIN));
-                let _ = write_config(MIN);
+                let _ = write_config(MIN, 0);
                 DestroyWindow(hwnd);
             }
+            c if c >= ID_MODE => set_mode(c - ID_MODE),
             c if c > ID_PRESET => set_percent(((c - ID_PRESET) * 10) as i32, true),
             _ => {}
         }
@@ -343,6 +439,73 @@ fn place_popup(hwnd: HWND) {
         x = x.clamp(work.left + gap, work.right - gap - w);
         let y = if anchor.y > (work.top + work.bottom) / 2 { work.bottom - gap - h } else { work.top + gap };
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        update_tooltip_rects(hwnd);
+    }
+}
+
+/// Mode buttons, spread across the popup width.
+fn mode_rects(hwnd: HWND) -> [RECT; 5] {
+    let k = scale(hwnd);
+    let (l, r) = track_bounds(hwnd);
+    let (bw, bh, top) = (px(MODE_W, k), px(MODE_H, k), px(MODE_Y, k));
+    let step = (r - l - bw) as f64 / (MODES.len() - 1) as f64;
+    let mut out = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 5];
+    for (i, o) in out.iter_mut().enumerate() {
+        let x = l + (step * i as f64).round() as i32;
+        *o = RECT { left: x, top, right: x + bw, bottom: top + bh };
+    }
+    out
+}
+
+fn mode_at(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
+    mode_rects(hwnd).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+}
+
+unsafe fn tool_info(hwnd: HWND, i: usize, rect: RECT) -> TTTOOLINFOW {
+    let mut ti: TTTOOLINFOW = zeroed();
+    ti.cbSize = size_of::<TTTOOLINFOW>() as u32;
+    ti.uFlags = TTF_SUBCLASS;
+    ti.hwnd = hwnd;
+    ti.uId = i;
+    ti.rect = rect;
+    ti
+}
+
+unsafe fn create_tooltips(hwnd: HWND, hinst: HINSTANCE) {
+    let tt = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        hwnd,
+        null_mut(),
+        hinst,
+        null(),
+    );
+    if tt.is_null() {
+        return;
+    }
+    SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 360);
+    for (i, r) in mode_rects(hwnd).iter().enumerate() {
+        let mut ti = tool_info(hwnd, i, *r);
+        // The tooltip keeps this pointer, so the text has to live forever.
+        ti.lpszText = Box::leak(wide(MODES[i].tip).into_boxed_slice()).as_mut_ptr();
+        SendMessageW(tt, TTM_ADDTOOLW, 0, &ti as *const _ as LPARAM);
+    }
+    S.with(|s| s.tooltip.set(tt));
+}
+
+fn update_tooltip_rects(hwnd: HWND) {
+    let tt = S.with(|s| s.tooltip.get());
+    if tt.is_null() {
+        return;
+    }
+    for (i, r) in mode_rects(hwnd).iter().enumerate() {
+        unsafe {
+            let ti = tool_info(hwnd, i, *r);
+            SendMessageW(tt, TTM_NEWTOOLRECTW, 0, &ti as *const _ as LPARAM);
+        }
     }
 }
 
@@ -431,7 +594,9 @@ unsafe fn paint(hwnd: HWND) {
     let old_font = SelectObject(dc, f_title);
     text(dc, "Volume boost", RECT { left: pad, top: px(16, k), right: w, bottom: px(36, k) }, TEXT, DT_LEFT);
     SelectObject(dc, f_sub);
-    let sub = if on { format!("+{:.1} dB, limiter on", gain_db(p)) } else { "Off".to_string() };
+    let mode = S.with(|s| s.mode.get());
+    let name = MODES[mode].name;
+    let sub = if on { format!("{name}, +{:.1} dB", gain_db(p)) } else if mode == 0 { "Off".to_string() } else { name.to_string() };
     text(dc, &sub, RECT { left: pad, top: px(38, k), right: w, bottom: px(56, k) }, MUTED, DT_LEFT);
     SelectObject(dc, f_big);
     text(dc, &format!("{p}%"), RECT { left: 0, top: px(14, k), right: w - pad, bottom: px(52, k) }, if on { ACCENT } else { TEXT }, DT_RIGHT);
@@ -461,6 +626,27 @@ unsafe fn paint(hwnd: HWND) {
         };
         text(dc, &format!("{v}%"), RECT { left, top: ly, right, bottom: lb }, FAINT, flag);
     }
+    // Mode buttons
+    let hover = S.with(|s| s.hover.get());
+    let hinst = GetModuleHandleW(null());
+    let isz = px(MODE_ICON, k);
+    for (i, rr) in mode_rects(hwnd).iter().enumerate() {
+        let selected = i == mode;
+        if selected {
+            fill_round(dc, *rr, px(8, k), CHIP);
+        } else if hover == i as i32 {
+            fill_round(dc, *rr, px(8, k), CHIP_HOVER);
+        }
+        let id = if selected { 20 + i } else { 10 + i };
+        let icon = LoadImageW(hinst, id as *const u16, IMAGE_ICON, isz, isz, LR_DEFAULTCOLOR) as HICON;
+        if !icon.is_null() {
+            let x = (rr.left + rr.right - isz) / 2;
+            let y = (rr.top + rr.bottom - isz) / 2;
+            DrawIconEx(dc, x, y, icon, isz, isz, 0, null_mut(), DI_NORMAL);
+            DestroyIcon(icon);
+        }
+    }
+
     if !status.is_empty() {
         text(dc, &status, RECT { left: pad, top: h - px(22, k), right: w - pad, bottom: h - px(6, k) }, WARN, DT_LEFT | DT_END_ELLIPSIS);
     }
@@ -517,15 +703,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => 1,
         WM_LBUTTONDOWN => {
             let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            if let Some(i) = mode_at(hwnd, x, y) {
+                set_mode(i);
+                return 0;
+            }
+            if y > px(MODE_Y - 8, scale(hwnd)) {
+                return 0;
+            }
             S.with(|s| s.dragging.set(true));
             SetCapture(hwnd);
             set_percent(percent_from_x(hwnd, x), false);
             0
         }
         WM_MOUSEMOVE => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
             if S.with(|s| s.dragging.get()) {
-                let x = (lp & 0xffff) as i16 as i32;
                 set_percent(percent_from_x(hwnd, x), false);
+            } else {
+                let h = mode_at(hwnd, x, y).map_or(-1, |i| i as i32);
+                if S.with(|s| s.hover.replace(h)) != h {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE_ => {
+            if S.with(|s| s.hover.replace(-1)) != -1 {
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -555,6 +763,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0x24 => set_percent(MIN, true),          // home
                 0x23 => set_percent(MAX, true),          // end
                 0x1B => hide_popup(hwnd),                // esc
+                k @ 0x31..=0x35 => set_mode((k - 0x31) as usize), // 1..5
                 _ => {}
             }
             0
@@ -566,6 +775,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED => {
             let r = &*(lp as *const RECT);
             SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            update_tooltip_rects(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -649,6 +859,7 @@ fn main() {
             s.icon_off.set(icon_off);
             s.taskbar_created.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         });
+        create_tooltips(hwnd, hinst);
 
         // First run: start with Windows by default.
         if reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Percent").is_none() {
@@ -656,7 +867,11 @@ fn main() {
             reg_set_dword(REG_APP, "Percent", MIN as u32);
         }
         let saved = reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Percent").unwrap_or(MIN as u32) as i32;
-        S.with(|s| s.percent.set(saved.clamp(MIN, MAX)));
+        let mode = reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Mode").unwrap_or(0) as usize;
+        S.with(|s| {
+            s.percent.set(saved.clamp(MIN, MAX));
+            s.mode.set(mode.min(MODES.len() - 1));
+        });
         update_tray(true);
         apply_now();
 
@@ -674,9 +889,12 @@ mod tests {
 
     #[test]
     fn config_text() {
-        assert_eq!(boost_text(100), "# Volume Boost: off\r\n");
-        let t = boost_text(200);
-        assert!(t.contains("VSTPlugin: Library boost_limiter.dll Gain 0.50172"), "{t}");
-        assert!(boost_text(400).contains("Gain 1.00000"));
+        assert_eq!(boost_text(100, 0), "# Volume Boost: off\r\n");
+        let t = boost_text(200, 0);
+        assert!(t.contains("VSTPlugin: Library boost_limiter.dll Gain 0.50172 Comp 0.00"), "{t}");
+        assert!(boost_text(400, 0).contains("Gain 1.00000"));
+        // A mode stays active at 100%: its EQ and compressor still apply.
+        let g = boost_text(100, 1);
+        assert!(g.contains("Filter: ON PK Fc 3000 Hz") && g.contains("Gain 0.00000 Comp 0.60"), "{g}");
     }
 }

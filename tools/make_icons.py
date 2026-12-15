@@ -40,3 +40,19 @@ OUT.mkdir(parents=True, exist_ok=True)
 save("off.ico", (200, 196, 188, 255), 1)
 save("on.ico", (226, 164, 82, 255), 3)
 print("wrote", OUT)
+
+
+# Mode icons (Lucide), pre-rendered by tools/render_mode_icons.js into PNGs.
+# Resource ids: muted = 10 + mode, accent = 20 + mode.
+import sys
+
+MODE_ICONS = ["volume-2", "gamepad-2", "headset", "clapperboard", "music"]
+MODE_SIZES = [16, 20, 24, 30, 32, 40, 48]
+png_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+if png_dir and png_dir.exists():
+    for i, name in enumerate(MODE_ICONS):
+        for tone in ("muted", "accent"):
+            imgs = [Image.open(png_dir / f"{name}_{tone}_{sz}.png").convert("RGBA") for sz in MODE_SIZES]
+            big = imgs[-1]
+            big.save(OUT / f"mode{i}_{tone}.ico", sizes=[(s, s) for s in MODE_SIZES], append_images=imgs[:-1])
+    print("wrote mode icons")
