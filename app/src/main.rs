@@ -417,7 +417,7 @@ unsafe fn paint(hwnd: HWND) {
     let bg = CreateSolidBrush(BG);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
-    SetBkMode(dc, TRANSPARENT);
+    SetBkMode(dc, TRANSPARENT as i32);
 
     let f_title = font(k, 10.5, 600);
     let f_sub = font(k, 9.0, 400);
